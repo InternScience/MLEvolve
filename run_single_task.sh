@@ -51,8 +51,8 @@ format_time() {
 export TIME_LIMIT=$(format_time $TIME_LIMIT_SECS)
 export STEP_LIMIT=500
 
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-CLOSEST_EXP_NAME="${TIMESTAMP}_${EXP_ID}"
+WORKSPACE_RECORD=$(mktemp) || exit 1
+trap 'rm -f -- "$WORKSPACE_RECORD"' EXIT
 
 # ── HuggingFace cache (optional, point to a shared directory) ──
 # export HF_ENDPOINT=https://huggingface.co
@@ -63,7 +63,7 @@ CLOSEST_EXP_NAME="${TIMESTAMP}_${EXP_ID}"
 
 
 # ── Run the main agent loop ──
-CUDA_VISIBLE_DEVICES=$MEMORY_INDEX timeout --foreground --signal=TERM --kill-after=10s "${TIME_LIMIT_SECS}s" python run.py \
+MLEVOLVE_WORKSPACE_RECORD="$WORKSPACE_RECORD" CUDA_VISIBLE_DEVICES=$MEMORY_INDEX timeout --foreground --signal=TERM --kill-after=10s "${TIME_LIMIT_SECS}s" python run.py \
   exp_id="${EXP_ID}" \
   dataset_dir="${dataset_dir}" \
   data_dir="${dataset_dir}/${EXP_ID}/prepared/public" \
@@ -81,10 +81,15 @@ elif [ $RUN_EXIT -eq 130 ]; then
   exit 130
 elif [ $RUN_EXIT -ne 0 ]; then
   echo "Run failed with exit code: $RUN_EXIT"
+  exit "$RUN_EXIT"
 fi
 
 # ── Post-processing: ensemble top solutions ──
+if ! IFS= read -r workspace < "$WORKSPACE_RECORD" || [[ ! -d "$workspace" ]]; then
+  echo "Run did not record a workspace. Cannot run submission fusion." >&2
+  exit 1
+fi
 echo "Running submission fusion ..."
 python utils/submission_fusion_utils.py \
   --task_id "${EXP_ID}" \
-  --exp_name "${CLOSEST_EXP_NAME}"
+  --workspace-dir "$workspace"

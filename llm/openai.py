@@ -6,13 +6,25 @@ import re
 import time
 from typing import Any
 
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 
 from config import Config
 from .gemini import FunctionSpec, compile_prompt_to_md
-from .model_profiles import get_profile, supports_json_schema, thinking_json_incompatible, supports_tool_choice_required, get_thinking_extra_body
+from .model_profiles import (
+    get_profile,
+    get_thinking_extra_body,
+    request_max_tokens,
+    stage_config,
+    supports_json_schema,
+    supports_tool_choice_required,
+    thinking_json_incompatible,
+)
 
 logger = logging.getLogger("MLEvolve")
+
+
+def _request_max_tokens(model, stage, requested):
+    return request_max_tokens(model, getattr(stage, "max_tokens", 16384), requested)
 
 
 def _strip_markdown_fences(args: str) -> str:
@@ -70,13 +82,6 @@ def _parse_json_args(args: str) -> dict:
 OutputType = str | dict
 
 
-def _stage_config_for_model(cfg: Config, model: str):
-    """Return code or feedback config depending on which model is being used."""
-    if cfg.agent.code.model == model:
-        return cfg.agent.code
-    return cfg.agent.feedback
-
-
 def _build_messages(system_message: str | None, user_message: str | None, model: str = "") -> list[dict[str, str]]:
     # Anthropic API (Claude) requires the messages array to contain at least
     # one user-role message; system is a separate top-level field. When only
@@ -100,6 +105,8 @@ def query(
     user_message: str | None,
     func_spec: FunctionSpec | None = None,
     cfg: Config | None = None,
+    *,
+    stage: str | None = None,
     **model_kwargs,
 ) -> tuple[OutputType, float, int, int, dict]:
     """OpenAI-compatible query (chat completions, optional function calling). Same return shape as gemini.query."""
@@ -107,9 +114,9 @@ def query(
         raise ValueError("cfg is required for OpenAI backend")
     filtered = {k: v for k, v in model_kwargs.items() if v is not None}
     model = filtered.get("model", "")
-    stage = _stage_config_for_model(cfg, model)
+    stage = stage_config(cfg, model, stage)
     client = OpenAI(
-        api_key=stage.api_key,
+        api_key=stage.api_key or None,
         base_url=stage.base_url or None,
         timeout=1200.0,
     )
@@ -130,23 +137,44 @@ def query(
         extra_body["top_k"] = profile["top_k"]
     if "enable_thinking" in profile:
         extra_body["enable_thinking"] = profile["enable_thinking"]
-    # Merge model-specific thinking params (synced from agentic-mle)
-    if use_thinking:
-        extra_body.update(get_thinking_extra_body(model))
+    # Send the selected mode explicitly where the provider supports it.
+    extra_body.update(get_thinking_extra_body(model, use_thinking=use_thinking))
 
     params: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": profile.get("temperature", filtered.get("temperature", 1.0)),
-        "max_tokens": filtered.get("max_tokens", 16384),
+        "max_tokens": _request_max_tokens(model, stage, filtered.get("max_tokens")),
     }
+    temperature = profile.get("temperature", filtered.get("temperature", 1.0))
+    if temperature is not None:
+        params["temperature"] = temperature
     if "top_p" in profile:
         params["top_p"] = profile["top_p"]
     if "presence_penalty" in profile:
         params["presence_penalty"] = profile["presence_penalty"]
+    gateway_gemini = model.lower().startswith("gemini")
+    deepseek = model.lower().startswith("deepseek")
+    if gateway_gemini:
+        extra_body["reasoning_effort"] = "low"
     if extra_body:
         params["extra_body"] = extra_body
-    if func_spec is not None:
+    if func_spec is not None and (gateway_gemini or deepseek):
+        format_instruction = (
+            f"{func_spec.description} Return exactly one JSON object matching this schema. "
+            f"JSON schema: {json.dumps(func_spec.json_schema, ensure_ascii=False)}"
+        )
+        if messages[-1]["role"] == "user":
+            messages[-1]["content"] += f"\n\n{format_instruction}"
+        else:
+            messages.append({"role": "user", "content": format_instruction})
+        if deepseek:
+            params["response_format"] = {"type": "json_object"}
+        else:
+            params["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": func_spec.name, "schema": func_spec.json_schema, "strict": False},
+            }
+    elif func_spec is not None:
         tool_dict = func_spec.as_openai_tool_dict
         if not supports_json_schema(model):
             tool_dict.pop("strict", None)
@@ -162,6 +190,7 @@ def query(
         logger.error(f"Error calling OpenAI-compatible API: {e}")
         raise
     req_time = time.time() - t0
+    usage = getattr(completion, "usage", None)
     choice = completion.choices[0]
     message = choice.message
 
@@ -172,20 +201,27 @@ def query(
         output = message.content or ""
         logger.info(f"OpenAI response: {output}", extra={"verbose": True})
     else:
-        if not message.tool_calls:
-            raise ValueError("Expected function call, got no tool_calls")
-        tc = message.tool_calls[0]
-        if tc.function.name != func_spec.name:
-            raise ValueError(f"Function name mismatch: expected {func_spec.name}, got {tc.function.name}")
-        try:
+        if message.tool_calls:
+            tc = message.tool_calls[0]
+            if tc.function.name != func_spec.name:
+                raise ValueError(f"Function name mismatch: expected {func_spec.name}, got {tc.function.name}")
             output = _parse_json_args(tc.function.arguments or "{}")
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid function arguments: {tc.function.arguments}")
-            raise e
+        else:
+            # Auto tool choice can return the requested JSON as ordinary text.
+            content = (message.content or "").strip()
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, flags=re.DOTALL | re.IGNORECASE)
+            try:
+                output = json.loads(fenced[1] if fenced else content)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Expected function call or JSON object in response") from exc
+            required = func_spec.json_schema.get("required", ())
+            if not isinstance(output, dict) or any(key not in output for key in required):
+                raise ValueError("Response JSON is missing required function fields")
+            logger.info("Parsed structured text response for %s", func_spec.name)
         logger.info(f"OpenAI function call response: {output}", extra={"verbose": True})
 
-    in_tok = getattr(completion.usage, "prompt_tokens", 0) or 0
-    out_tok = getattr(completion.usage, "completion_tokens", 0) or 0
+    in_tok = getattr(usage, "prompt_tokens", 0) or 0
+    out_tok = getattr(usage, "completion_tokens", 0) or 0
     info = {
         "model": getattr(completion, "model", model),
         "created": getattr(completion, "created", int(time.time())),
@@ -241,7 +277,7 @@ def generate(
     model = stage.model
     messages = _prompt_to_messages(prompt, model=model)
     client = OpenAI(
-        api_key=stage.api_key,
+        api_key=stage.api_key or None,
         base_url=stage.base_url or None,
         timeout=1200.0,
     )
@@ -259,21 +295,24 @@ def generate(
         extra_body["top_k"] = profile["top_k"]
     if "enable_thinking" in profile:
         extra_body["enable_thinking"] = profile["enable_thinking"]
-    # Merge model-specific thinking params (synced from agentic-mle)
-    if use_thinking:
-        extra_body.update(get_thinking_extra_body(model))
+    # Send the selected mode explicitly where the provider supports it.
+    extra_body.update(get_thinking_extra_body(model, use_thinking=use_thinking))
 
     params: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": profile.get("temperature", temperature if temperature is not None else 1.0),
-        "max_tokens": max_tokens if max_tokens is not None else 16384,
+        "max_tokens": _request_max_tokens(model, stage, max_tokens),
         "stream": True,
     }
+    sampling_temperature = profile.get("temperature", temperature if temperature is not None else 1.0)
+    if sampling_temperature is not None:
+        params["temperature"] = sampling_temperature
     if "top_p" in profile:
         params["top_p"] = profile["top_p"]
     if "presence_penalty" in profile:
         params["presence_penalty"] = profile["presence_penalty"]
+    if model.lower().startswith("gemini"):
+        extra_body["reasoning_effort"] = "high"
     if extra_body:
         params["extra_body"] = extra_body
     if stop_tokens:
@@ -288,18 +327,43 @@ def generate(
             params["response_format"] = {"type": "json_object"}
 
     logger.info(f"generate messages: {len(messages)} turns", extra={"verbose": True})
+    can_retry_without_thinking = use_thinking and model.lower().startswith("deepseek")
+    original_partial_output = None
     for attempt in range(max_retries):
+        finish_reason = None
         try:
             stream = client.chat.completions.create(**params)
             full_text = ""
             for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    full_text += chunk.choices[0].delta.content
+                if chunk.choices:
+                    choice = chunk.choices[0]
+                    finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+                    if choice.delta.content:
+                        full_text += choice.delta.content
             if "</think>" in full_text:
-                full_text = full_text[full_text.find("</think>") + 8:]
+                full_text = full_text.split("</think>", 1)[1]
+            if finish_reason == "length" or not full_text.strip():
+                outcome = "truncated" if finish_reason == "length" else "empty"
+                logger.warning(
+                    "Generation %s for %s (finish_reason=%s, max_tokens=%s)",
+                    outcome, model, finish_reason, params["max_tokens"],
+                )
+                if can_retry_without_thinking and attempt + 1 < max_retries:
+                    can_retry_without_thinking = False
+                    original_partial_output = full_text
+                    params["extra_body"] = {"thinking": {"type": "disabled"}}
+                    logger.info("Retrying generation once with DeepSeek thinking disabled")
+                    continue
             logger.info(f"generate response: {full_text}", extra={"verbose": True})
-            return full_text
+            # Keep nonempty partial output available to the existing diff recovery.
+            return full_text or original_partial_output or ""
         except Exception as e:
+            if isinstance(e, APIStatusError):
+                if original_partial_output is not None and e.status_code in (400, 422):
+                    logger.warning("DeepSeek route rejected the non-thinking retry (%s)", e.status_code)
+                    return original_partial_output
+                if e.status_code not in (408, 409, 429) and e.status_code < 500:
+                    raise
             logger.warning(f"generate failed, retrying {attempt + 1}/{max_retries}: {e}")
             if attempt >= max_retries - 1:
                 logger.error("generate retry limit reached")

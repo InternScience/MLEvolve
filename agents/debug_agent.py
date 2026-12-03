@@ -4,6 +4,7 @@ from typing import Any, List, Tuple
 from llm import compile_prompt_to_md, generate
 from engine.search_node import SearchNode
 from agents.coder import plan_and_code_query
+from agents.coder.base_coder import DIFF_REWRITE_NOTE
 from utils.response import extract_plan_from_diff_response, wrap_code
 from agents.prompts import (
     ROBUSTNESS_GENERALIZATION_STRATEGY,
@@ -215,7 +216,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                         current_code = updated_code
                         total_applied += count
 
-                    if total_applied > 0 and current_code and current_code != parent_node.code and not has_incomplete_block:
+                    if total_applied > 0 and current_code.strip() != parent_node.code.strip() and not has_incomplete_block:
                         plan = extract_plan_from_diff_response(response).strip()
                         if not plan:
                             error_parts = []
@@ -242,6 +243,11 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                                 "Your previous diff output appears truncated/incomplete (missing closing '>>>>>>> REPLACE'). "
                                 f"I have already applied {total_applied} patch(es) to the code. "
                                 "Please continue and provide ONLY the remaining patches."
+                            )
+                        elif count > 0 or (total_applied > 0 and current_code.strip() == parent_node.code.strip()):
+                            retry_note = (
+                                "Your previous SEARCH/REPLACE blocks left the parent code unchanged. "
+                                "Provide a patch whose REPLACE text actually fixes the reported error."
                             )
                         else:
                             retry_note = (
@@ -284,7 +290,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                 else:
                     logger.warning(f"All {max_diff_retries} diff attempts failed, will fallback to full rewrite")
 
-        if code is None and total_applied > 0:
+        if code is None and total_applied > 0 and current_code.strip() != parent_node.code.strip():
             code = current_code
             if plan is None:
                 plan = "Partial diff patches applied; continuing with partially fixed code."
@@ -292,7 +298,10 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
     if code is None:
         logger.info(f"Falling back to full code rewrite debugging method for node {parent_node.id}")
         prompt_complete = build_prompt_complete(base_instructions, use_full_code_requirement=True)
-        plan, code = plan_and_code_query(agent, prompt_complete)
+        plan, code = plan_and_code_query(
+            agent, prompt_complete, parent_code=parent_node.code,
+            retry_note=DIFF_REWRITE_NOTE if agent.acfg.use_diff_mode else "",
+        )
 
     from_topk = getattr(parent_node, '_topk_triggered', False)
 

@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from llm import compile_prompt_to_md
+from llm import compile_prompt_to_md, generate
 from engine.search_node import SearchNode
 from agents.coder import plan_and_code_query, stepwise_plan_and_code_query
 from agents.triggers import register_node
@@ -43,6 +43,18 @@ def run(agent, init_solution_path: Optional[str] = None) -> SearchNode:
             logger.info(f"[draft] → node {new_node.id} (branch={new_node.branch_id}) [init_solution]")
             return new_node
 
+    prompt = _build_draft_prompt(agent, agent.virtual_root.fetch_child_memory())
+    prompt_complete = _format_draft_prompt(agent, prompt)
+    agent.virtual_root.add_expected_child_count()
+    plan, code = _generate_draft(agent, prompt, prompt_complete)
+    new_node = SearchNode(plan=plan, code=code, parent=agent.virtual_root, stage="draft",
+                          local_best_node=agent.virtual_root)
+    register_node(agent, new_node, prompt_complete, new_branch=True)
+    logger.info(f"[draft] → node {new_node.id} (branch={new_node.branch_id})")
+    return new_node
+
+
+def _build_draft_prompt(agent, memory: str):
     professional_identity = (
         "🏆 You are a Kaggle Grandmaster - a top-tier ML expert competing to WIN.\n\n"
         "**Your Standards**:\n"
@@ -63,7 +75,7 @@ def run(agent, init_solution_path: Optional[str] = None) -> SearchNode:
     prompt: Any = {
         "Introduction": introduction,
         "Task description": agent.task_desc,
-        "Memory": agent.virtual_root.fetch_child_memory(),
+        "Memory": memory,
         "Instructions": {},
     }
     prompt["Instructions"] |= prompt_resp_fmt()
@@ -154,35 +166,97 @@ def run(agent, init_solution_path: Optional[str] = None) -> SearchNode:
     prompt["Instructions"] |= get_prompt_environment()
     prompt["Instructions"] |= ROBUSTNESS_GENERALIZATION_STRATEGY
 
-    instructions = f"\n# Instructions\n\n"
+    return prompt
+
+
+def _format_draft_prompt(agent, prompt):
+    instructions = "\n# Instructions\n\n"
     instructions += compile_prompt_to_md(prompt["Instructions"], 2)
 
     memory_section = ""
     if prompt.get("Memory", "").strip():
-        memory_section = f"\n# Memory\nBelow is a record of previous solution attempts and their outcomes:\n {prompt['Memory']}\n"
+        memory_section = f"\n# Memory\nBelow is a record of previous solution attempts:\n {prompt['Memory']}\n"
 
     user_prompt = f"\n# Task description\n{prompt['Task description']}{memory_section}\n{instructions}"
     assistant_prefix = f"Let me approach this systematically.\nFirst, I'll examine the dataset:\n{agent.data_preview}"
-    prompt_complete = build_chat_prompt_for_model(
-        agent.acfg.code.model, introduction, user_prompt, assistant_prefix
+    return build_chat_prompt_for_model(
+        agent.acfg.code.model, prompt["Introduction"], user_prompt, assistant_prefix
     )
-    agent.virtual_root.add_expected_child_count()
 
+
+def _generate_draft(agent, prompt, prompt_complete):
     if agent.use_stepwise_generation:
-        plan, code = stepwise_plan_and_code_query(
-            agent_instance=agent,
-            prompt_base=prompt,
-            data_preview=agent.data_preview,
-            context={
-                "stage": "draft",
-                "memory": prompt.get("Memory", ""),
-            },
-        )
+        try:
+            plan, code = stepwise_plan_and_code_query(
+                agent_instance=agent,
+                prompt_base=prompt,
+                data_preview=agent.data_preview,
+                context={
+                    "stage": "draft",
+                    "memory": prompt.get("Memory", ""),
+                },
+            )
+        except ValueError as exc:
+            logger.warning("Stepwise draft failed, falling back to full draft: %s", exc)
+            plan, code = plan_and_code_query(agent, prompt_complete)
     else:
         plan, code = plan_and_code_query(agent, prompt_complete)
-    new_node = SearchNode(plan=plan, code=code, parent=agent.virtual_root, stage="draft",
-                        local_best_node=agent.virtual_root)
-    register_node(agent, new_node, prompt_complete, new_branch=True)
+    return plan, code
 
-    logger.info(f"[draft] → node {new_node.id} (branch={new_node.branch_id})")
-    return new_node
+
+def plan_initial_draft(agent, prior_plans: tuple[str, ...]):
+    memory = "\n\n".join(
+        f"Attempt #{index}:\nDesign: {plan}"
+        for index, plan in enumerate(prior_plans, 1)
+    )
+    prompt = _build_draft_prompt(agent, memory)
+    planning_instructions = {
+        key: prompt["Instructions"][key]
+        for key in ("🔬 Critical: Scientific Approach to Design", "Solution sketch guideline")
+    }
+    if agent.use_coldstart and agent.coldstart_description not in (None, "", "None model"):
+        planning_instructions["Locally available model guidance"] = agent.coldstart_description
+    planning_prompt = {
+        **prompt,
+        "Introduction": (
+            "Design a distinct machine learning approach for the competition. "
+            "Return only the proposed plan in plain text, without implementation code."
+        ),
+        "Instructions": planning_instructions,
+    }
+    for _ in range(3):
+        plan = generate(
+            prompt=_format_draft_prompt(agent, planning_prompt),
+            cfg=agent.cfg,
+            temperature=agent.acfg.code.temp,
+            max_retries=3,
+        ).strip()
+        if plan and "```" not in plan:
+            return plan, prompt
+    raise ValueError("Initial draft planner did not return a plain-text plan")
+
+
+def code_initial_draft(agent, plan: str, prompt):
+    coding_prompt = {
+        **prompt,
+        "Introduction": (
+            "Implement the approved machine learning design for this competition. "
+            "Keep the approved design fixed and return a complete runnable solution."
+        ),
+        "Instructions": {
+            **prompt["Instructions"],
+            "Approved design": (
+                f"{plan}\nImplement this design. Use the other plans in Memory only "
+                "as context about which alternative approaches were considered."
+            ),
+        },
+    }
+    del coding_prompt["Instructions"]["🔬 Critical: Scientific Approach to Design"]
+    # Diversity was enforced when selecting the plan. The coder implements that plan.
+    coding_prompt["Instructions"]["Solution sketch guideline"] = [
+        "Use the specified evaluation setup and prepared data in ./input.",
+        "Keep the first implementation simple and avoid unnecessary ensembles or searches.",
+    ]
+    prompt_complete = _format_draft_prompt(agent, coding_prompt)
+    _, code = _generate_draft(agent, coding_prompt, prompt_complete)
+    return code, prompt_complete

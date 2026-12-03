@@ -1,3 +1,4 @@
+import ast
 import json
 import re
 
@@ -68,6 +69,21 @@ def extract_code(text):
     for match in matches:
         code_block = match[1]
         parsed_codes.append(code_block)
+
+    if not parsed_codes and text.count("```") == 1:
+        opening = re.search(r"^[ \t]*```(?:python|py)?[ \t]*\r?\n", text, re.MULTILINE | re.IGNORECASE)
+        if opening:
+            tail = text[opening.end():].strip()
+            try:
+                program = ast.parse(tail)
+            except SyntaxError:
+                return ""
+            if any(
+                not isinstance(stmt, ast.Expr) or isinstance(stmt.value, ast.Call)
+                for stmt in program.body
+            ) and is_valid_python_script(tail):
+                return format_code(tail)
+            return ""
 
     if len(parsed_codes) == 0:
         matches = re.findall(r"^(```(python)?)?\n?(.*?)\n?(```)?$", text, re.DOTALL)

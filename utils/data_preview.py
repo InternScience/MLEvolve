@@ -5,6 +5,7 @@ Contains functions to manually generate a textual preview of some common file ty
 import json
 import os
 import logging
+import re
 from pathlib import Path
 
 import humanize
@@ -251,7 +252,7 @@ logger = logging.getLogger("MLEvolve")
 
 def clean_task_desc(task_desc: str, cfg) -> str:
     """Clean task_desc with LLM (remove env-only noise, keep core task); append sample_submission format if present."""
-    from llm import query
+    from llm import compile_prompt_to_md, query
 
     acfg = cfg.agent
     alignment_rule = (
@@ -296,14 +297,21 @@ def clean_task_desc(task_desc: str, cfg) -> str:
             system_message=prompt,
             user_message=None,
             model=acfg.code.model,
+            stage="code",
             temperature=0.0,
             cfg=cfg
         )
-        logger.info(f"Task description cleaned for code review")
         cleaned_desc = cleaned_desc.strip()
+        if not cleaned_desc:
+            raise ValueError("Empty cleaned description")
+        evaluation_heading = r"(?im)^\s*#{1,6}\s+(?:evaluation|metric)(?:\s|$)"
+        if isinstance(task_desc, str) and re.search(evaluation_heading, task_desc):
+            if not re.search(evaluation_heading, cleaned_desc):
+                raise ValueError("Cleaned description omitted the evaluation section")
+        logger.info("Task description cleaned for code review")
     except Exception as e:
-        logger.warning(f"Failed to clean task_desc with LLM: {e}. Using original.")
-        cleaned_desc = task_desc
+        logger.warning("Failed to clean task_desc with LLM: %s. Using original.", e)
+        cleaned_desc = task_desc if isinstance(task_desc, str) else compile_prompt_to_md(task_desc)
 
     input_dir = os.path.join(cfg.workspace_dir, "input")
     sample_submission_paths = [

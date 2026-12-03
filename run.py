@@ -1,10 +1,8 @@
-import atexit
-import logging
-import sys
-import shutil
+import os
 import time
-import threading
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from agents.draft_agent import plan_initial_draft
 from engine.agent_search import AgentSearch as Agent
 from engine.executor import Interpreter
 from engine.search_node import Journal
@@ -20,6 +18,7 @@ import torch
 
 
 def run():
+    workspace_record = os.environ.pop("MLEVOLVE_WORKSPACE_RECORD", None)
     cfg = load_cfg()
     if cfg.torch_hub_dir:
         torch.hub.set_dir(cfg.torch_hub_dir)
@@ -36,14 +35,8 @@ def run():
 
     with Status("Preparing agent workspace (copying and extracting files) ..."):
         prep_agent_workspace(cfg)
-
-    global_step = 0
-
-    def cleanup():
-        if global_step == 0:
-            shutil.rmtree(cfg.workspace_dir)
-
-    atexit.register(cleanup)
+    if workspace_record:
+        Path(workspace_record).write_text(f"{cfg.workspace_dir}\n", encoding="utf-8")
 
     journal = Journal()
     agent = Agent(
@@ -56,7 +49,6 @@ def run():
         cfg.workspace_dir, **OmegaConf.to_container(cfg.exec), cfg=cfg  # type: ignore
     )
 
-    global_step = len(journal)
     status = Status("[green]Generating code...")
 
     def exec_callback(*args, **kwargs):
@@ -74,106 +66,124 @@ def run():
 
     max_workers = interpreter.max_parallel_run
     total_steps = cfg.agent.steps
-    initial_draft_count = cfg.agent.initial_drafts
-    logger.info(f"🚀 ThreadPool max_workers set to: {max_workers} (matching interpreter capacity)")
-    logger.info(f"🎯 Initial draft count: {initial_draft_count} (will be executed sequentially for diversity)")
+    initial_draft_count = min(cfg.agent.initial_drafts, cfg.agent.search.num_drafts, total_steps)
+    logger.info("Execution workers: %d. Initial drafts: %d.", max_workers, initial_draft_count)
 
-    lock = threading.Lock()
-    completed = 0
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    draft_workers = ThreadPoolExecutor(max_workers=max(1, initial_draft_count))
+    interrupted = False
+    try:
+        pending = set()
+        completed = 0
+        initial_results = []
+        if initial_draft_count > 0:
+            agent.update_data_preview()
+            agent.search_start_time = time.time()
+            completed, initial_results = run_initial_drafts(
+                agent, cfg, initial_draft_count, draft_workers, executor,
+                exec_callback, pending, logger,
+            )
 
-    pending_draft_nodes = []
-    if initial_draft_count > 0 and total_steps > 0:
-        logger.info(f"📝 Phase 1: Sequential draft generation (code only, {initial_draft_count} drafts)")
+        slots = min(max_workers, total_steps - completed) - len(pending)
+        for slot in range(slots):
+            node = initial_results[slot] if slot < len(initial_results) else None
+            pending.add(executor.submit(step_task, node))
 
-        def step_task_generate_only():
-            logger.info(f"[step_task_generate_only] Generating draft from virtual root")
-            return agent.step(exec_callback=exec_callback, node=None, execute_immediately=False)
+        while completed < total_steps and pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED, timeout=1.0)
+            next_nodes = []
+            for future in done:
+                try:
+                    node = future.result()
+                except Exception:
+                    logger.exception("Search step failed")
+                    next_nodes.append(None)
+                    continue
+                if node is None:
+                    logger.info("No available search node")
+                else:
+                    next_nodes.append(node)
 
-        for draft_idx in range(min(initial_draft_count, total_steps)):
-            try:
-                logger.info(f"🔨 Generating draft {draft_idx + 1}/{min(initial_draft_count, total_steps)} (code only)")
-                cur_node = step_task_generate_only()
-                pending_draft_nodes.append(cur_node)
-                logger.info(f"✅ Draft {draft_idx + 1} code generated: node.id={cur_node.id}, added to virtual_root.children")
-
-            except Exception as e:
-                logger.exception(f"❌ Exception during draft {draft_idx + 1} generation: {e}")
-
-        logger.info(f"✅ Phase 1 complete: {len(pending_draft_nodes)} draft codes generated")
-
-    if pending_draft_nodes or completed < total_steps:
-        logger.info(f"🚀 Phase 2: Pipelined parallel execution")
-        logger.info(f"   - Pending draft executions: {len(pending_draft_nodes)}")
-        logger.info(f"   - Remaining steps: {total_steps - completed}")
-
-        def execute_draft_node(node):
-            try:
-                executed_node = agent.execute_deferred_node(node, exec_callback)
-                logger.info(f"✅ Draft node {executed_node.id} executed: metric={executed_node.metric.value}")
-                return executed_node
-            except Exception as e:
-                logger.exception(f"❌ Exception during draft node {node.id} execution: {e}")
-                return None
-
-        executor = ThreadPoolExecutor(max_workers=max_workers)
-        interrupted = False
-        try:
-            futures = set()
-            for i, node in enumerate(pending_draft_nodes):
-                futures.add(executor.submit(execute_draft_node, node))
-                logger.info(f"📤 Submitted draft execution: {node.id}")
-                if i < len(pending_draft_nodes) - 1:
-                    time.sleep(10)
-                    logger.info(f"⏱️  Waiting 10s before next draft to stagger initialization...")
-
-            initial_step_tasks = min(max_workers, total_steps - completed) - len(pending_draft_nodes)
-            if initial_step_tasks > 0:
-                for _ in range(initial_step_tasks):
-                    futures.add(executor.submit(step_task))
-                    logger.info(f"📤 Submitted initial step_task to fill thread pool")
-
-            while completed < total_steps:
-                done, _ = wait(futures, return_when=FIRST_COMPLETED, timeout=1.0)
-
-                if not done:
-                    continue  # timeout, no completed futures, retry (allows SIGINT handling)
-
-                for fut in done:
-                    futures.remove(fut)
-                    try:
-                        cur_node = fut.result()
-                        if cur_node:
-                            logger.info(f"✅ Task completed: node_id={cur_node.id}, step={cur_node.step}, is_buggy={cur_node.is_buggy}, metric={cur_node.metric.value if cur_node.metric else 'N/A'}")
-                        else:
-                            logger.warning(f"⚠️  Task returned None (execution failed)")
-                    except Exception as e:
-                        logger.exception(f"❌ Exception during task execution: {e}")
-                        cur_node = None
-
-                    with lock:
-                        save_run(cfg, journal)
-                        completed = len(journal) - 1  # Exclude virtual node
-                        if completed == total_steps:
-                            logger.info(journal_to_string_tree(journal))
-
-                    if completed + len(futures) < total_steps:
-                        futures.add(executor.submit(step_task, cur_node))
-                        logger.info(f"📤 Submitted next task based on node {cur_node.id if cur_node else 'None'}")
-                    logger.info(f"📊 Progress: {completed}/{total_steps} steps completed, {len(futures)} tasks running")
-        except KeyboardInterrupt:
-            interrupted = True
-            logger.info("KeyboardInterrupt received, terminating subprocesses and shutting down...")
-            interpreter.terminate_all_subprocesses()
-            executor.shutdown(wait=False, cancel_futures=True) if sys.version_info >= (3, 9) else executor.shutdown(wait=False)
-            raise
-        finally:
-            if not interrupted:
-                executor.shutdown(wait=True)
-    else:
-        logger.info(f"✅ All steps completed in Phase 1 (total_steps={total_steps} <= initial_draft_count={initial_draft_count})")
+            if done:
+                completed = save_progress(agent, cfg)
+                capacity = min(max_workers, total_steps - completed) - len(pending)
+                for node in next_nodes[:max(0, capacity)]:
+                    pending.add(executor.submit(step_task, node))
+                logger.info("Progress: %d/%d steps completed, %d tasks running", completed, total_steps, len(pending))
+                if completed == total_steps:
+                    logger.info(journal_to_string_tree(journal))
+    except KeyboardInterrupt:
+        interrupted = True
+        logger.info("KeyboardInterrupt received, terminating subprocesses")
+        interpreter.terminate_all_subprocesses()
+        raise
+    finally:
+        draft_workers.shutdown(wait=not interrupted, cancel_futures=interrupted)
+        executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
     interpreter.cleanup_session(-1)
 
 
-if __name__ == "__main__":    
+def save_progress(agent, cfg):
+    with agent.journal_lock:
+        save_run(cfg, agent.journal)
+        return len(agent.journal) - 1
+
+
+def run_initial_drafts(agent, cfg, count, draft_workers, executor, exec_callback, executions, logger):
+    """Schedule plans in order, and let each completed plan enter the coding pool."""
+    next_index = 1
+    plans = []
+    planning = draft_workers.submit(plan_initial_draft, agent, ())
+    coding = {}
+    completed = 0
+    results = []
+
+    while planning is not None or coding:
+        active = set(coding) | executions
+        if planning is not None:
+            active.add(planning)
+        done, _ = wait(active, return_when=FIRST_COMPLETED, timeout=1.0)
+
+        if planning in done:
+            done.remove(planning)
+            try:
+                plan, prompt = planning.result()
+            except Exception:
+                logger.exception("Initial draft %d planning failed", next_index)
+            else:
+                plans.append(plan)
+                coding[draft_workers.submit(agent.prepare_initial_draft, plan, prompt)] = next_index
+                logger.info("Initial draft %d plan ready, code generation submitted", next_index)
+
+            next_index += 1
+            planning = (
+                draft_workers.submit(plan_initial_draft, agent, tuple(plans))
+                if next_index <= count else None
+            )
+
+        for future in done:
+            if future in coding:
+                index = coding.pop(future)
+                try:
+                    node, prompt = future.result()
+                except Exception:
+                    logger.exception("Initial draft %d code generation or review failed", index)
+                    continue
+                agent.register_initial_draft(node, prompt)
+                executions.add(executor.submit(agent.execute_deferred_node, node, exec_callback))
+                logger.info("Initial draft %d code reviewed, execution submitted for node %s", index, node.id)
+            else:
+                executions.remove(future)
+                try:
+                    results.append(future.result())
+                except Exception:
+                    logger.exception("Initial draft execution failed")
+                completed = save_progress(agent, cfg)
+
+    agent.current_step = len(agent.journal)
+    return completed, results
+
+
+if __name__ == "__main__":
     run()

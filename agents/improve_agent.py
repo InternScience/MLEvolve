@@ -17,6 +17,7 @@ from agents.prompts import (
 )
 from agents.planner import run_planner, generate_initial_plan, refine_plan_to_json, build_planner_task, build_planner_suffix, build_chat_prompt_for_model
 from agents.coder import plan_and_code_query
+from agents.coder.base_coder import DIFF_REWRITE_NOTE
 from agents.coder.diff_coder import diff_generate_and_apply
 
 logger = logging.getLogger("MLEvolve")
@@ -243,9 +244,11 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
             plan, code = _diff_improve(agent, prompt, agent.data_preview, parent_node)
         except Exception as e:
             logger.warning(f"Diff improve failed: {e}, falling back to full rewrite")
-            plan, code = plan_and_code_query(agent, prompt_complete)
+            plan, code = plan_and_code_query(
+                agent, prompt_complete, parent_code=parent_node.code, retry_note=DIFF_REWRITE_NOTE,
+            )
     else:
-        plan, code = plan_and_code_query(agent, prompt_complete)
+        plan, code = plan_and_code_query(agent, prompt_complete, parent_code=parent_node.code)
 
     from_topk = getattr(parent_node, '_topk_triggered', False)
 

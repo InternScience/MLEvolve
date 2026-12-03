@@ -48,11 +48,15 @@ agent:
     temp: 1
     base_url: ""   # Gemini API endpoint
     api_key: ""    # Gemini API key
+    # max_tokens: 16384    # output budget per call (default 16384)
+    # backend: openai      # force transport: openai | gemini (default: inferred from model name)
   feedback:
     model: gemini-3-pro-preview
     temp: 1
     base_url: ""   # Gemini API endpoint
     api_key: ""    # Gemini API key
+    # max_tokens: 16384
+    # backend: openai
 
   # --- Submission check ---
   check_data_leakage: True

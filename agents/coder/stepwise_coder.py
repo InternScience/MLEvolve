@@ -77,12 +77,12 @@ class StepAgent:
             code = extract_code(completion_text)
             nl_text = extract_text_up_to_code(completion_text)
 
-            if code and nl_text:
+            if code:
                 return nl_text, code
 
             logger.debug(f"Extraction retry for {self.name}...")
         logger.warning(f"Code extraction failed after retries for {self.name}")
-        return "", completion_text  # type: ignore
+        raise ValueError(f"Code extraction failed after retries for {self.name}")
 
     def _build_prompt(
         self,
@@ -291,12 +291,12 @@ class MetaAgent:
             code = extract_code(completion_text)
             nl_text = extract_text_up_to_code(completion_text)
 
-            if code and nl_text:
+            if code:
                 return nl_text, code
 
             logger.debug("Extraction retry for MetaAgent merge...")
         logger.warning("Code extraction failed after retries for MetaAgent merge")
-        return "", completion_text 
+        raise ValueError("Code extraction failed after retries for MetaAgent merge")
 
     def _build_merge_prompt(
         self,

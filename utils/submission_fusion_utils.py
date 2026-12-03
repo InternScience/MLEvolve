@@ -315,11 +315,16 @@ def get_weights(metrics: List[float], maximize_flags: List[bool],
 
 def ensemble(args):
     cfg = EnsembleConfig()
-    exp_name = get_closest_run_dir(args.runs_root, args.exp_name)
-    if exp_name is None:
-        raise FileNotFoundError(f"No matching run directory found for exp_name={args.exp_name}")
-    print(f"Experiment: {exp_name}")
-    base_dir = f"{exp_name}/workspace/"
+    workspace = getattr(args, "workspace_dir", None)
+    if workspace is None:
+        run_dir = getattr(args, "run_dir", None)
+        if run_dir is None:
+            run_dir = get_closest_run_dir(args.runs_root, args.exp_name)
+        if run_dir is None:
+            raise FileNotFoundError(f"No matching run directory found for exp_name={args.exp_name}")
+        workspace = Path(run_dir) / "workspace"
+    print(f"Workspace: {workspace}")
+    base_dir = str(workspace)
 
     # Select solution directory
     if args.use_llm_selection and os.path.exists(os.path.join(base_dir, "top_solution_llm/")):
@@ -538,7 +543,10 @@ def _align_submission(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rule-ensemble")
     parser.add_argument("--task_id", type=str, required=True)
-    parser.add_argument("--exp_name", type=str, required=True)
+    run = parser.add_mutually_exclusive_group(required=True)
+    run.add_argument("--exp_name", type=str)
+    run.add_argument("--run-dir", type=Path, help="Use this exact run directory instead of timestamp matching")
+    run.add_argument("--workspace-dir", type=Path, help="Use this exact workspace directory")
     parser.add_argument("--runs_root", type=str,
                         default="./runs/")
     parser.add_argument("--tag_path", type=str,

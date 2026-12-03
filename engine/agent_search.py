@@ -19,6 +19,7 @@ from agents import (
     code_review_agent,
     result_parse_agent,
 )
+from agents.triggers import register_node
 from engine import node_selection, evaluation, execution, solution_manager
 from engine.conditions import is_branch_stagnant
 from utils.data_preview import clean_task_desc
@@ -81,7 +82,7 @@ class AgentSearch:
 
         self.metric_maximize: bool | None = None
         self.metric_maximize_reasoning: str | None = None
-        result_parse_agent.determine_metric_direction(self)
+        result_parse_agent.determine_metric_direction(self, task_desc)
 
         # Global memory
         self.global_memory = None
@@ -128,6 +129,48 @@ class AgentSearch:
 
     def is_root(self, node: SearchNode):
         return node.id is self.virtual_root.id
+
+    def _skip_unchanged_candidate(self, node: SearchNode) -> bool:
+        parent = node.parent
+        if parent is None or parent.exec_time is None or node.code.strip() != parent.code.strip():
+            return False
+
+        with self.journal_lock:
+            if node.execution_skipped:
+                return True
+            node.execution_skipped = True
+            node.is_terminal = True
+            node.pending_execution = False
+            node.metric = WorstMetricValue()
+            node.analysis = "Execution skipped: final code is unchanged from the executed parent."
+            node.finish_time = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self.journal.append(node)
+        logger.info("[skip] node %s has unchanged code from executed parent %s", node.id, parent.id)
+        return True
+
+    def _review_candidate(self, node: SearchNode) -> None:
+        reviewed_code = code_review_agent.run(self, node)
+        if reviewed_code.strip() != node.code.strip():
+            logger.info(f"Node {node.id} code has been reviewed and modified")
+            node.code = reviewed_code
+        else:
+            logger.info(f"Node {node.id} code unchanged after review")
+
+    def prepare_initial_draft(self, plan: str, prompt):
+        code, prompt_complete = draft_agent.code_initial_draft(self, plan, prompt)
+        node = SearchNode(plan=plan, code=code, stage="draft")
+        self._review_candidate(node)
+        return node, prompt_complete
+
+    def register_initial_draft(self, node: SearchNode, prompt) -> None:
+        root = self.virtual_root
+        node.parent = root
+        node.local_best_node = root
+        node.lock = True
+        node.pending_execution = True
+        root.children.add(node)
+        root.add_expected_child_count()
+        register_node(self, node, prompt, new_branch=True)
 
     def _run_single_step(
         self,
@@ -200,12 +243,10 @@ class AgentSearch:
                     if init_solution_path:
                         logger.info(f"Node {result_node.id} from init_solution, skipping code review")
                     else:
-                        reviewed_code = code_review_agent.run(self, result_node)
-                        if reviewed_code.strip() != result_node.code.strip():
-                            logger.info(f"Node {result_node.id} code has been reviewed and modified")
-                            result_node.code = reviewed_code
-                        else:
-                            logger.info(f"Node {result_node.id} passed code review without changes")
+                        self._review_candidate(result_node)
+
+                    if self._skip_unchanged_candidate(result_node):
+                        return True, result_node
 
                     if not execute_immediately:
                         logger.info(f"Node {result_node.id} code generated and reviewed, execution deferred")
@@ -250,13 +291,15 @@ class AgentSearch:
         exec_callback: ExecCallbackType,
         execute_immediately: bool = True,
         init_solution_path: Optional[str] = None,
-    ) -> SearchNode:
+    ) -> SearchNode | None:
         if not self.journal.nodes or self.data_preview is None:
             self.update_data_preview()
             self.search_start_time = time.time()
 
-        if not node or node.stage == "root":
+        if not node or node.stage == "root" or node.execution_skipped:
             node = node_selection.select_with_soft_switch(self)
+            if node is None:
+                return None
 
         _root, result_node = self._run_single_step(
             node,
@@ -291,6 +334,9 @@ class AgentSearch:
         if not hasattr(node, 'pending_execution') or not node.pending_execution:
             logger.warning(f"Node {node.id} is not marked for deferred execution")
             return node
+
+        if self._skip_unchanged_candidate(node):
+            return self.virtual_root
 
         logger.info(f"Executing deferred node {node.id}")
         parent_node = node.parent

@@ -73,5 +73,10 @@
   "ventilator-pressure-prediction": "Others",
   "vesuvius-challenge-ink-detection": "Segmentation",
   "vinbigdata-chest-xray-abnormalities-detection": "Detection",
-  "whale-categorization-playground": "General Image"
+  "whale-categorization-playground": "General Image",
+  "playground-series-s6e2": "Others",
+  "march-machine-learning-mania-2026": "Others",
+  "stanford-rna-3d-folding-2": "NLP",
+  "ai-mathematical-olympiad-progress-prize-3": "NLP",
+  "deep-past-initiative-machine-translation": "Machine Translation"
 }

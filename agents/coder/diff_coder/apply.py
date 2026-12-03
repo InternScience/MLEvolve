@@ -52,7 +52,7 @@ def apply_diff_with_retry(
                     current_code = updated_code
                     total_applied += count
 
-                if total_applied > 0 and current_code != original_code and not has_incomplete_block:
+                if total_applied > 0 and current_code.strip() != original_code.strip() and not has_incomplete_block:
                     logger.info(f"Successfully applied {total_applied} diff patch(es)")
                     return current_code, total_applied, ""
                 else:
@@ -62,6 +62,11 @@ def apply_diff_with_retry(
                             "(missing closing '>>>>>>> REPLACE'). "
                             f"I have already applied {total_applied} patch(es). "
                             "Please continue and provide ONLY the remaining patches."
+                        )
+                    elif count > 0 or (total_applied > 0 and current_code.strip() == original_code.strip()):
+                        retry_note = (
+                            "Your previous SEARCH/REPLACE blocks left the parent code unchanged. "
+                            "Provide a patch whose REPLACE text makes the intended change."
                         )
                     else:
                         retry_note = (

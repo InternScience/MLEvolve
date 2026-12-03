@@ -6,15 +6,17 @@ import logging
 import time
 import traceback
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 
 import backoff
 import jsonschema
 from dataclasses_json import DataClassJsonMixin
-from funcy import notnone, once, select_values
+from funcy import notnone, select_values
 from google import genai
 from google.genai import types
 from config import Config
+from .model_profiles import request_max_tokens, stage_config
 
 logger = logging.getLogger("MLEvolve")
 
@@ -24,6 +26,12 @@ logger = logging.getLogger("MLEvolve")
 PromptType = str | dict | list
 FunctionCallType = dict
 OutputType = str | FunctionCallType
+
+
+def _finish_reason(response) -> str | None:
+    candidates = getattr(response, "candidates", None)
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    return getattr(reason, "value", reason)
 
 
 def _build_thinking_config(model_name: str, level: str = "high"):
@@ -123,13 +131,16 @@ GEMINI_TIMEOUT_EXCEPTIONS = (
 )
 
 
-@once
-def _setup_gemini_client(cfg: Config):
-    global _client
-    _client = genai.Client(
-        api_key=cfg.agent.code.api_key,
-        http_options={'base_url': cfg.agent.code.base_url, 'timeout': 1200000}
-    )
+@lru_cache(maxsize=8)
+def _configured_gemini_client(base_url: str, api_key: str) -> genai.Client:
+    options = {"timeout": 1200000}
+    if base_url:
+        options["base_url"] = base_url.rstrip("/")
+    return genai.Client(api_key=api_key or None, http_options=options)
+
+
+def _client_for_stage(stage) -> genai.Client:
+    return _configured_gemini_client(stage.base_url, stage.api_key)
 
 
 def _convert_func_spec_to_gemini_tool(func_spec: FunctionSpec) -> types.Tool:
@@ -147,10 +158,14 @@ def query(
     user_message: str | None,
     func_spec: FunctionSpec | None = None,
     cfg: Config = None,
+    *,
+    stage: str | None = None,
     **model_kwargs,
 ) -> tuple[OutputType, float, int, int, dict]:
-    _setup_gemini_client(cfg)
     filtered_kwargs: dict = select_values(notnone, model_kwargs)  # type: ignore
+    model = filtered_kwargs.get("model", "gemini-3-pro-preview")
+    stage = stage_config(cfg, model, stage)
+    client = _client_for_stage(stage)
 
     # Construct contents for Gemini
     contents = []
@@ -167,7 +182,7 @@ def query(
     # Build generation config with tools if func_spec is provided
     config_params = {
         "temperature": filtered_kwargs.get("temperature", 1.0),
-        "max_output_tokens": filtered_kwargs.get("max_tokens", 16384),
+        "max_output_tokens": request_max_tokens(model, getattr(stage, "max_tokens", 16384), filtered_kwargs.get("max_tokens")),
     }
     thinking_cfg = _build_thinking_config(filtered_kwargs.get("model", ""), level="low")
     if thinking_cfg is not None:
@@ -183,20 +198,21 @@ def query(
     logger.info(f"Querying Gemini with model: {filtered_kwargs.get('model')}")
 
     try:
-        response = _client.models.generate_content(
-            model=filtered_kwargs.get("model", "gemini-3-pro-preview"),
+        response = client.models.generate_content(
+            model=model,
             contents=contents,
             config=generation_config,
         )
         req_time = time.time() - t0
+        usage = getattr(response, "usage_metadata", None)
+        text = response.text
 
         # Parse response
         if func_spec is None:
-            output = response.text
+            output = text
             logger.info(f"Gemini response: {output}", extra={"verbose": True})
         else:
-            text = response.text
-            if not text:
+            if not (text and text.strip()):
                 raise ValueError("No response text from Gemini for structured output")
             output = json.loads(text)
             if isinstance(output, list):
@@ -206,11 +222,8 @@ def query(
                     raise ValueError("Gemini returned empty array for structured output")
             logger.info(f"Gemini structured output response: {output}", extra={"verbose": True})
 
-        in_tokens = 0
-        out_tokens = 0
-        if hasattr(response, 'usage_metadata'):
-            in_tokens = getattr(response.usage_metadata, 'prompt_token_count', 0)
-            out_tokens = getattr(response.usage_metadata, 'candidates_token_count', 0)
+        in_tokens = getattr(usage, "prompt_token_count", 0)
+        out_tokens = getattr(usage, "candidates_token_count", 0)
 
         info = {
             "model": filtered_kwargs.get("model", "gemini-3-pro-preview"),
@@ -249,7 +262,8 @@ def generate(
     Returns:
         The generated text (with <think> blocks stripped).
     """
-    _setup_gemini_client(cfg)
+    stage = cfg.agent.code
+    client = _client_for_stage(stage)
 
     # Convert dict/list prompts to markdown string
     if prompt is not None and not isinstance(prompt, str):
@@ -259,7 +273,7 @@ def generate(
 
     config_params = {
         "temperature": temperature if temperature is not None else 1.0,
-        "max_output_tokens": max_tokens if max_tokens is not None else 16384,
+        "max_output_tokens": request_max_tokens(stage.model, getattr(stage, "max_tokens", 16384), max_tokens),
         "stop_sequences": stop_tokens,
     }
     thinking_cfg = _build_thinking_config(cfg.agent.code.model, level="high")
@@ -273,24 +287,49 @@ def generate(
 
     generation_config = types.GenerateContentConfig(**config_params)
     model_name = cfg.agent.code.model
+    can_retry_with_less_thinking = thinking_cfg is not None
+    initial_output = None
 
     for attempt in range(max_retries):
+        finish_reason = None
         try:
-            response = _client.models.generate_content_stream(
+            response = client.models.generate_content_stream(
                 model=model_name,
                 contents=prompt,
                 config=generation_config,
             )
             full_text = ""
             for chunk in response:
+                finish_reason = _finish_reason(chunk) or finish_reason
                 if chunk.text:
                     full_text += chunk.text
 
-            # Strip thinking tags
             if "</think>" in full_text:
-                full_text = full_text[full_text.find("</think>") + 8:]
+                full_text = full_text.split("</think>", 1)[1]
+            empty = not full_text.strip()
+            truncated = finish_reason == "MAX_TOKENS"
+            if truncated or empty:
+                status = "truncated" if truncated else "empty"
+                logger.warning(
+                    "Gemini generation %s for %s (finish_reason=%s, max_output_tokens=%s)",
+                    status, model_name, finish_reason, config_params["max_output_tokens"],
+                )
+                recoverable = truncated or finish_reason in (None, "STOP", "FINISH_REASON_UNSPECIFIED")
+                if recoverable and can_retry_with_less_thinking and attempt + 1 < max_retries:
+                    can_retry_with_less_thinking = False
+                    initial_output = full_text
+                    generation_config = types.GenerateContentConfig(
+                        **{**config_params, "thinking_config": _build_thinking_config(model_name, level="low")}
+                    )
+                    logger.info("Retrying Gemini generation once with lower thinking")
+                    continue
+            else:
+                status = "completed"
 
             logger.info(f"generate response: {full_text}", extra={"verbose": True})
+            # Retain partial output for the diff parser if the recovery came back empty.
+            if empty and finish_reason in (None, "STOP", "FINISH_REASON_UNSPECIFIED", "MAX_TOKENS"):
+                return initial_output or full_text
             return full_text
 
         except Exception as e:

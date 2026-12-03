@@ -94,12 +94,10 @@ def diff_generate_and_apply(
 
     plan_str = format_planning_result_for_plan(planning_result)
 
-    if final_code:
-        logger.info(f"Diff completed: applied {total_applied} patch(es)")
-        return plan_str, final_code
-    else:
-        logger.warning("All diff attempts failed, returning original code")
-        return plan_str, parent_code
+    if not final_code or not total_applied or final_code.strip() == parent_code.strip():
+        raise ValueError("Diff generation did not change the parent code")
+    logger.info(f"Diff completed: applied {total_applied} patch(es)")
+    return plan_str, final_code
 
 
 # ============ Internal helpers ============

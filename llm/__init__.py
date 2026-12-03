@@ -3,11 +3,18 @@ from . import gemini as _gemini
 from . import openai as _openai
 from .gemini import FunctionSpec, OutputType, PromptType, compile_prompt_to_md
 from config import Config
+from .model_profiles import stage_config
 logger = logging.getLogger("MLEvolve")
 
 
-def _provider(model: str) -> str:
-    """Use Gemini backend for model names starting with 'gemini', else OpenAI-compatible (e.g. Qwen)."""
+def _provider(model: str, cfg: Config | None = None, stage: str | None = None) -> str:
+    """Use the configured transport when the model is served through a gateway."""
+    if cfg is not None:
+        settings = stage_config(cfg, model, stage)
+        if backend := getattr(settings, "backend", None):
+            if backend not in ("openai", "gemini"):
+                raise ValueError(f"Unsupported LLM backend: {backend}")
+            return backend
     return "gemini" if (model or "").lower().startswith("gemini") else "openai"
 
 
@@ -18,7 +25,9 @@ def query(
     temperature: float | None = None,
     max_tokens: int | None = None,
     func_spec: FunctionSpec | None = None,
-    cfg:Config=None,
+    cfg: Config | None = None,
+    *,
+    stage: str | None = None,
     **model_kwargs,
 ) -> OutputType:
     """
@@ -31,6 +40,7 @@ def query(
         model (str): string identifier for the model to use (e.g. "gemini-3-pro-preview")
         temperature (float | None, optional): Temperature to sample at. Defaults to the model-specific default.
         max_tokens (int | None, optional): Maximum number of tokens to generate. Defaults to the model-specific max tokens.
+        stage: Config section to use ("code" or "feedback").
         func_spec (FunctionSpec | None, optional): Optional FunctionSpec object defining a function call. If given, the return value will be a dict.
 
     Returns:
@@ -59,13 +69,14 @@ def query(
     if func_spec:
         logger.info(f"function spec: {func_spec.to_dict()}", extra={"verbose": True})
 
-    provider = _provider(model)
+    provider = _provider(model, cfg, stage)
     if provider == "openai":
         output, req_time, in_tok_count, out_tok_count, info = _openai.query(
             system_message=system_message,
             user_message=user_message,
             func_spec=func_spec,
             cfg=cfg,
+            stage=stage,
             **model_kwargs,
         )
     else:
@@ -74,6 +85,7 @@ def query(
             user_message=user_message,
             func_spec=func_spec,
             cfg=cfg,
+            stage=stage,
             **model_kwargs,
         )
     logger.info("---Query complete---", extra={"verbose": True})
@@ -93,7 +105,7 @@ def generate(
 ):
     """Streaming text generation. Dispatches to Gemini or OpenAI-compatible backend by cfg.agent.code.model."""
     model = getattr(cfg.agent.code, "model", "") or ""
-    if _provider(model) == "openai":
+    if _provider(model, cfg) == "openai":
         return _openai.generate(
             prompt=prompt,
             cfg=cfg,

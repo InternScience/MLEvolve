@@ -37,43 +37,58 @@ def _compute_exploration_constant(agent):
     )
 
 
-def select(agent, node: SearchNode):
-    """UCT selection: recurse from node, return node to expand (root lock for drafts)."""
-    def _best_child(n: SearchNode) -> SearchNode:
-        C = _compute_exploration_constant(agent)
-        if agent.is_root(n):
-            filtered_children = [child for child in n.children if not child.lock]
-            selected_node = n
-            if len(filtered_children) > 0:
-                selected_node = max(filtered_children,
-                                    key=lambda child: child.uct_value(exploration_constant=C))
-            if selected_node.stage in ["draft", "fusion_draft"]:
-                selected_node.lock = True
-            return selected_node
-        else:
-            return max(n.children, key=lambda child: child.uct_value(exploration_constant=C))
+def select(agent, node: SearchNode) -> SearchNode | None:
+    """Choose a node by UCT, backtracking out of branches with only skipped children."""
+    exhausted = set()
+    locked_draft = None
+    aggregation_considered = False
 
-    while node and not node.is_terminal:
-        if not node.reached_child_limit(scfg=agent.scfg):
-            if node.is_buggy and node.is_debug_success is True:
-                node = _best_child(node)
-            elif node.continue_improve and len(node.children) > 0:
-                node = _best_child(node)
-            else:
-                logger.info(f"[select] → node {node.id} (method=expand)")
+    while node is not None:
+        root = agent.is_root(node)
+        if not node.execution_skipped:
+            if node.is_terminal:
                 return node
-        else:
-            if agent.is_root(node) and getattr(agent.acfg, "use_aggregation", True) and should_trigger_branch_fusion(agent) and random.random() < agent.acfg.branch_fusion_trigger_prob:
-                logger.info(f"Root node {node.id} is fully expanded for regular drafts, aggregation conditions met (including probability), returning root")
+
+            children = [
+                child for child in node.children
+                if not child.execution_skipped and child not in exhausted and (not root or not child.lock)
+            ]
+            at_limit = node.reached_child_limit(scfg=agent.scfg)
+            prefer_child = (node.is_buggy and node.is_debug_success) or node.continue_improve
+            if not at_limit and (not children or not prefer_child):
+                logger.info("[select] → node %s (method=expand)", node.id)
                 return node
-            next_node = _best_child(node)
-            if next_node.id == node.id:
-                # All children locked (e.g. root drafts all locked); cannot descend, return current node
-                logger.info(f"[select] \u2192 node {node.id} (method=forced_return, all children locked)")
+            if at_limit and root and not aggregation_considered:
+                aggregation_considered = True
+                if (
+                    getattr(agent.acfg, "use_aggregation", True)
+                    and should_trigger_branch_fusion(agent)
+                    and random.random() < agent.acfg.branch_fusion_trigger_prob
+                ):
+                    logger.info("Root node %s reached its draft limit, triggering aggregation", node.id)
+                    return node
+            if children:
+                C = _compute_exploration_constant(agent)
+                node = max(children, key=lambda child: child.uct_value(exploration_constant=C))
+                if root and node.stage in ("draft", "fusion_draft"):
+                    node.lock = True
+                    locked_draft = node
+                continue
+            if root and not exhausted and not any(child.execution_skipped for child in node.children):
+                # Preserve the existing root fallback while drafts are in flight.
+                logger.info("[select] → node %s (method=forced_return, all children locked)", node.id)
                 return node
-            node = next_node
-    logger.info(f"[select] → node {node.id} (method=uct)")
-    return node
+
+        if root:
+            break
+        exhausted.add(node)
+        if node is locked_draft:
+            node.lock = False
+            locked_draft = None
+        node = node.parent
+
+    logger.info("[select] No available node to expand")
+    return None
 
 
 def get_exploration_weight(time_elapsed: float, total_time: float,
@@ -163,7 +178,7 @@ def select_from_top_k_weighted(agent, top_k_nodes: List[dict]) -> SearchNode:
     return selected['node']
 
 
-def select_with_soft_switch(agent) -> SearchNode:
+def select_with_soft_switch(agent) -> SearchNode | None:
     """Soft switch: exploration (UCT) vs exploitation (Top-K) by time progress."""
     if agent.search_start_time is None:
         logger.info("📊 Search not started yet, using standard UCT")
@@ -183,15 +198,20 @@ def select_with_soft_switch(agent) -> SearchNode:
     )
 
     if random.random() < exploration_weight:
+        mode = "uct"
         logger.info(f"📊 Exploration mode (weight={exploration_weight:.2%}, "
                    f"time={time_progress:.1%})")
-        return select(agent, agent.virtual_root)
-
+        selected = select(agent, agent.virtual_root)
+        if selected is None and scfg.min_exploration_weight < 1.0:
+            mode = "topk_fallback"
+            logger.info("No UCT candidates available, checking remaining Top-K capacity")
     else:
-        # Top-K exploitation
+        mode = "topk"
+        selected = None
         logger.info(f"🎯 Exploitation mode (weight={1-exploration_weight:.2%}, "
                    f"time={time_progress:.1%})")
 
+    if mode in ("topk", "topk_fallback"):
         if time_progress < scfg.explore_switch_end:
             k = scfg.topk_early_k
             max_from_same_branch = scfg.topk_early_max_per_branch
@@ -210,23 +230,26 @@ def select_with_soft_switch(agent) -> SearchNode:
         )
 
         if not top_k_nodes:
-            logger.warning("No valid Top-K nodes found, fallback to standard UCT")
-            return select(agent, agent.virtual_root)
-
-        available_nodes = [
-            item for item in top_k_nodes
-            if not item['node'].reached_child_limit(agent.scfg, for_topk=True)
-        ]
-
-        if available_nodes:
-            selected_node = select_from_top_k_weighted(agent, available_nodes)
-            logger.info(f"✅ Selected unexpanded Top-K node {selected_node.id} (from {len(available_nodes)}/{len(top_k_nodes)} available)")
-            selected_node._topk_triggered = True
-            return selected_node
+            if mode == "topk":
+                logger.warning("No valid Top-K nodes found, fallback to standard UCT")
+                mode = "uct_fallback"
+                selected = select(agent, agent.virtual_root)
         else:
-            logger.info(f"⚠️ All Top-{len(top_k_nodes)} nodes fully expanded, will apply UCT from selected node")
-            selected_node = select_from_top_k_weighted(agent, top_k_nodes)
-            logger.info(f"Selected fully expanded node {selected_node.id}, applying UCT from it")
-            uct_node = select(agent, selected_node)
-            uct_node._topk_triggered = True
-            return uct_node
+            available_nodes = [
+                item for item in top_k_nodes
+                if not item['node'].reached_child_limit(agent.scfg, for_topk=True)
+            ]
+
+            if available_nodes:
+                selected = select_from_top_k_weighted(agent, available_nodes)
+                logger.info(f"✅ Selected unexpanded Top-K node {selected.id} (from {len(available_nodes)}/{len(top_k_nodes)} available)")
+                selected._topk_triggered = True
+            elif mode == "topk":
+                logger.info(f"⚠️ All Top-{len(top_k_nodes)} nodes fully expanded, will apply UCT from selected node")
+                selected_node = select_from_top_k_weighted(agent, top_k_nodes)
+                logger.info(f"Selected fully expanded node {selected_node.id}, applying UCT from it")
+                selected = select(agent, selected_node)
+                if selected is not None and selected.branch_id == selected_node.branch_id:
+                    selected._topk_triggered = True
+
+    return selected

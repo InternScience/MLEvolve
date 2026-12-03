@@ -10,6 +10,7 @@ from agents.prompts import prompt_resp_fmt, get_impl_guideline_from_agent
 from agents.improve_agent import run as run_improve
 from agents.planner import run_planner, build_planner_task, build_chat_prompt_for_model
 from agents.coder import plan_and_code_query
+from agents.coder.base_coder import DIFF_REWRITE_NOTE
 from agents.coder.diff_coder import diff_generate_and_apply
 from engine import solution_manager
 from agents.triggers import register_node
@@ -143,9 +144,11 @@ def fuse_two_nodes(agent, source_node: SearchNode, target_node: SearchNode) -> S
             plan, code = _diff_fusion(agent, prompt, agent.data_preview, source_node)
         except Exception as e:
             logger.warning(f"Diff fusion failed: {e}, falling back to full fusion")
-            plan, code = plan_and_code_query(agent, prompt_complete)
+            plan, code = plan_and_code_query(
+                agent, prompt_complete, parent_code=source_node.code, retry_note=DIFF_REWRITE_NOTE,
+            )
     else:
-        plan, code = plan_and_code_query(agent, prompt_complete)
+        plan, code = plan_and_code_query(agent, prompt_complete, parent_code=source_node.code)
 
     from_topk = getattr(source_node, '_topk_triggered', False)
 
@@ -285,9 +288,11 @@ def _fuse_with_multiple_references(
             plan, code = _diff_multi_fusion(agent, prompt, agent.data_preview, parent_node)
         except Exception as e:
             logger.warning(f"Diff multi-fusion failed: {e}, falling back to full rewrite")
-            plan, code = plan_and_code_query(agent, prompt_complete)
+            plan, code = plan_and_code_query(
+                agent, prompt_complete, parent_code=parent_node.code, retry_note=DIFF_REWRITE_NOTE,
+            )
     else:
-        plan, code = plan_and_code_query(agent, prompt_complete)
+        plan, code = plan_and_code_query(agent, prompt_complete, parent_code=parent_node.code)
 
     from_topk = getattr(parent_node, '_topk_triggered', False)
 
@@ -315,21 +320,10 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
         logger.info(f"No fusion candidates found for node {parent_node.id}, falling back to normal improve")
         return run_improve(agent, parent_node)
 
+    parent_node.add_expected_child_count()
     if len(candidates) == 1:
-        fused_node = fuse_two_nodes(agent, parent_node, candidates[0])
-        parent_node.add_expected_child_count()
-        return fused_node
-
-    elif len(candidates) <= 5:
-        fused_node = _fuse_with_multiple_references(agent, parent_node, candidates)
-        parent_node.add_expected_child_count()
-        return fused_node
-
-    else:
-        top_5_candidates = candidates[:5]
-        fused_node = _fuse_with_multiple_references(agent, parent_node, top_5_candidates)
-        parent_node.add_expected_child_count()
-        return fused_node
+        return fuse_two_nodes(agent, parent_node, candidates[0])
+    return _fuse_with_multiple_references(agent, parent_node, candidates[:5])
 
 
 # ============ Diff fusion pipeline ============

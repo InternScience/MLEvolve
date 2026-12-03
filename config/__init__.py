@@ -34,6 +34,8 @@ class StageConfig:
     temp: float
     base_url: str
     api_key: str
+    max_tokens: int = 16384
+    backend: str | None = None
 
 @dataclass
 class DecayConfig:
@@ -226,8 +228,15 @@ def prep_cfg(cfg: Config):
     return cast(Config, cfg)
 
 
+def _config_for_output(cfg: Config):
+    config = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    config.agent.code.api_key = ""
+    config.agent.feedback.api_key = ""
+    return config
+
+
 def print_cfg(cfg: Config) -> None:
-    rich.print(Syntax(OmegaConf.to_yaml(cfg), "yaml", theme="paraiso-dark"))
+    rich.print(Syntax(OmegaConf.to_yaml(_config_for_output(cfg)), "yaml", theme="paraiso-dark"))
 
 
 def load_task_desc(cfg: Config):
@@ -276,7 +285,7 @@ def save_run(cfg: Config, journal):
     serialize.dump_json(journal, cfg.log_dir / "journal.json")
     serialize.dump_json(filtered_journal, cfg.log_dir / "filtered_journal.json")
     # save config
-    OmegaConf.save(config=cfg, f=cfg.log_dir / "config.yaml")
+    OmegaConf.save(config=_config_for_output(cfg), f=cfg.log_dir / "config.yaml")
     
     # save the best found solution
     best_node = journal.get_best_node()

@@ -1,8 +1,10 @@
 import logging
+import math
+import re
 import time
 from typing import cast
 
-from llm import FunctionSpec, query
+from llm import FunctionSpec, compile_prompt_to_md, query
 from engine.search_node import SearchNode
 from engine.executor import ExecutionResult
 from utils.metric import MetricValue, WorstMetricValue
@@ -27,26 +29,24 @@ metric_direction_func_spec = FunctionSpec(
                 "description": "Brief explanation of why this metric direction is chosen based on the task's evaluation metric description.",
             },
         },
-        "required": [
-            "lower_is_better",
-            "reasoning",
-        ],
+        "required": ["reasoning"],
     },
     description="Determine whether the evaluation metric should be minimized or maximized based on the task description.",
 )
 
 
-def determine_metric_direction(agent) -> None:
+def determine_metric_direction(agent, task_desc=None) -> None:
     logger.info("=" * 80)
     logger.info("Starting pre-determination of metric optimization direction...")
     logger.info("=" * 80)
 
+    description = compile_prompt_to_md(agent.task_desc if task_desc is None else task_desc)
     prompt = f"""You are analyzing a machine learning competition task. Your task is to determine whether the evaluation metric should be minimized or maximized.
 
     **IMPORTANT: Focus on the EVALUATION section in the task description, which specifies the metric used to score submissions.**
 
     Task Description:
-    {agent.task_desc}
+    {description}
 
     Based on the evaluation metric mentioned in the task description, determine:
     - If the metric should be MINIMIZED (lower is better), set lower_is_better to TRUE.
@@ -60,6 +60,7 @@ def determine_metric_direction(agent) -> None:
     3. Whether the metric measures error/loss (minimize) or performance/quality (maximize)
 
     Provide clear reasoning based on the evaluation metric specified in the task.
+    If the direction cannot be determined from the task, omit lower_is_better.
     """
 
     max_retries = 3
@@ -76,12 +77,18 @@ def determine_metric_direction(agent) -> None:
                     user_message=None,
                     func_spec=metric_direction_func_spec,
                     model=agent.acfg.feedback.model,
+                    stage="feedback",
                     temperature=agent.acfg.feedback.temp,
                     cfg=agent.cfg
                 ),
             )
 
-            lower_is_better = response["lower_is_better"]
+            lower_is_better = response.get("lower_is_better")
+            if lower_is_better is None:
+                logger.warning("Task description did not establish metric direction")
+                return
+            if type(lower_is_better) is not bool:
+                raise ValueError("Metric direction must be a JSON boolean")
             agent.metric_maximize = not lower_is_better
             reasoning = response.get("reasoning", "")
             agent.metric_maximize_reasoning = reasoning
@@ -104,10 +111,7 @@ def determine_metric_direction(agent) -> None:
             else:
                 logger.error("=" * 80)
                 logger.error(f"All {max_retries} attempts failed. Last error: {e}")
-                logger.error("Using default value maximize=True (assuming higher is better)")
-                logger.error("=" * 80)
-                agent.metric_maximize = True
-                agent.metric_maximize_reasoning = "Default: assuming higher is better (most common case)"
+                logger.warning("Metric direction remains unset until a validated execution review provides it")
 
 
 def get_review_func_spec(use_memory: bool) -> FunctionSpec:
@@ -165,7 +169,7 @@ def _build_introduction(agent) -> str:
             "data preprocessing, feature engineering, model architecture/training, and validation strategy.\n"
         )
     intro += "\nDo NOT omit any field."
-    return intro
+    return intro + "\n\nTask description:\n" + agent.task_desc
     
 
 
@@ -301,8 +305,22 @@ def _mark_content_quality_failure(node: SearchNode, content_error):
 
 
 def _validate_metric_direction(agent, node: SearchNode, response: dict):
-    returned_maximize = not response["lower_is_better"]
-    if agent.metric_maximize is not None and returned_maximize != agent.metric_maximize:
+    lower_is_better = response.get("lower_is_better")
+    with agent.journal_lock:
+        if agent.metric_maximize is None and type(lower_is_better) is bool:
+            agent.metric_maximize = not lower_is_better
+            agent.metric_maximize_reasoning = "First validated execution review"
+            logger.info("Metric direction established by execution review: maximize=%s", agent.metric_maximize)
+        maximize = agent.metric_maximize
+
+    if maximize is None:
+        node.is_buggy = True
+        node.metric = WorstMetricValue()
+        node.analysis += "\nMetric direction could not be determined."
+        return
+
+    returned_maximize = not lower_is_better if type(lower_is_better) is bool else maximize
+    if returned_maximize != maximize:
         logger.error("=" * 80)
         logger.error(f"METRIC DIRECTION MISMATCH for Node {node.id}!")
         logger.error(f"  - Returned lower_is_better = {response['lower_is_better']} (maximize={returned_maximize})")
@@ -321,7 +339,7 @@ def _validate_metric_direction(agent, node: SearchNode, response: dict):
     else:
         logger.info(f"Node {node.id} metric direction validated: maximize={agent.metric_maximize}")
         node.metric = MetricValue(
-            response["metric"], maximize=agent.metric_maximize
+            response["metric"], maximize=maximize
         )
 
 
@@ -374,80 +392,112 @@ def _save_to_global_memory(agent, node: SearchNode):
             logger.warning(f"[AgentSearch] Failed to save node {node.id} to global memory: {e}")
 
 
+_FINAL_SCORE = re.compile(
+    r"^\s*Final Validation Score\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _review_bool(value) -> bool | None:
+    if type(value) is bool:
+        return value
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("true", "1", "yes"):
+            return True
+        if value in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _finite_metric(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _reported_final_score(output: list[str]) -> float | None:
+    for line in reversed("".join(output).splitlines()):
+        match = _FINAL_SCORE.fullmatch(line)
+        if match:
+            return _finite_metric(match[1])
+    return None
+
+
 def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
-    max_retries = 3
-    for retry_idx in range(max_retries):
+    node.absorb_exec_result(exec_result)
+    has_csv_submission = _check_submission_file(agent, node)
+    final_score = _reported_final_score(exec_result.term_out)
+    can_fallback = (
+        node.exc_type is None and has_csv_submission and final_score is not None
+        and agent.metric_maximize is not None
+    )
+    prompt = {
+        "Introduction": _build_introduction(agent),
+        "Implementation": wrap_code(node.code),
+        "Execution output": wrap_code(node.term_out, lang=""),
+    }
+
+    response = None
+    for _ in range(3):
         try:
-            logger.info(f"Agent is parsing execution results for node {node.id}")
-
-            node.absorb_exec_result(exec_result)
-
-            introduction = _build_introduction(agent)
-            prompt = {
-                "Introduction": introduction,
-                "Implementation": wrap_code(node.code),
-                "Execution output": wrap_code(node.term_out, lang=""),
-            }
-
-            response = cast(
-                dict,
-                query(
-                    system_message=prompt,
-                    user_message=None,
-                    func_spec=get_review_func_spec(getattr(agent.acfg, "use_global_memory", False)),
-                    model=agent.acfg.feedback.model,
-                    temperature=agent.acfg.feedback.temp,
-                    cfg=agent.cfg
-                ),
+            logger.info("Agent is parsing execution results for node %s", node.id)
+            review = query(
+                system_message=prompt,
+                user_message=None,
+                func_spec=get_review_func_spec(getattr(agent.acfg, "use_global_memory", False)),
+                model=agent.acfg.feedback.model,
+                stage="feedback",
+                temperature=agent.acfg.feedback.temp,
+                cfg=agent.cfg,
             )
+            if not isinstance(review, dict) or _review_bool(review.get("is_bug")) is None:
+                raise ValueError("Execution review is missing a boolean is_bug")
+            response = {
+                **review,
+                "is_bug": _review_bool(review["is_bug"]),
+                "lower_is_better": _review_bool(review.get("lower_is_better")),
+            }
+            break
+        except Exception as exc:
+            logger.warning("[parse] review unavailable for node %s: %s", node.id, exc)
+            if can_fallback:
+                break
 
-            # Gemini structured output may omit required fields; fill defaults
-            response.setdefault("is_bug", True)
-            response.setdefault("summary", "No summary returned by model.")
-            response.setdefault("metric", None)
-            response.setdefault("lower_is_better",
-                                not agent.metric_maximize if agent.metric_maximize is not None else False)
-
-            metric_val = response.get("metric")
-            if not isinstance(metric_val, (int, float)):
-                try:
-                    response["metric"] = float(metric_val)
-                except (TypeError, ValueError):
-                    response["metric"] = None
-
-            for bool_field in ("is_bug", "lower_is_better"):
-                v = response.get(bool_field)
-                if isinstance(v, str):
-                    response[bool_field] = v.strip().lower() not in ("false", "0", "no", "")
-
-            has_csv_submission = _check_submission_file(agent, node)
-
-            node.analysis = response["summary"]
-            _save_code_summary(agent, node, response)
-            _determine_buggy(node, response, has_csv_submission)
-
-            if not node.is_buggy:
-                _validate_format_with_retry(agent, node)
-
-            if node.is_buggy:
-                node.metric = WorstMetricValue()
-            else:
-                _validate_metric_direction(agent, node, response)
-                _check_data_leakage(agent, node, response)
-
-            status = "FAIL" if node.is_buggy else "PASS"
-            metric_val = node.metric.value if node.metric else None
-            logger.info(f"[parse] node {node.id}: {status} | metric={metric_val}")
-
-            _save_to_global_memory(agent, node)
-
+    if response is None:
+        if not can_fallback:
+            logger.error("Execution result parsing failed for node %s", node.id)
+            node.is_buggy = True
+            node.metric = WorstMetricValue()
+            node.analysis = "Execution result parsing failed after multiple attempts."
             return node
-        except Exception as e:
-            logger.warning(f"[parse] tool call failed: {e}")
-            continue
+        logger.info("[parse] node %s: using printed score and submission checks after review failure", node.id)
+        response = {
+            "is_bug": False,
+            "summary": "Execution review unavailable. Using the script's final validation score.",
+        }
 
-    logger.error(f"All {max_retries} parse attempts failed for node {node.id}, marking as buggy")
-    node.is_buggy = True
-    node.metric = WorstMetricValue()
-    node.analysis = "Execution result parsing failed after multiple attempts."
+    reviewed_metric = _finite_metric(response.get("metric"))
+    response["metric"] = final_score if final_score is not None else reviewed_metric
+    node.analysis = response.get("summary") or "No summary returned by model."
+    _save_code_summary(agent, node, response)
+    _determine_buggy(node, response, has_csv_submission)
+
+    if not node.is_buggy:
+        _validate_format_with_retry(agent, node)
+
+    if node.is_buggy:
+        node.metric = WorstMetricValue()
+    else:
+        _validate_metric_direction(agent, node, response)
+        if not node.is_buggy:
+            _check_data_leakage(agent, node, response)
+
+    status = "FAIL" if node.is_buggy else "PASS"
+    logger.info("[parse] node %s: %s | metric=%s", node.id, status, node.metric.value)
+    _save_to_global_memory(agent, node)
     return node

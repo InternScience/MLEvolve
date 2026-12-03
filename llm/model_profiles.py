@@ -17,6 +17,26 @@ Longer prefixes take precedence (e.g. "gpt-4o" wins over "gpt").
 
 from __future__ import annotations
 
+def stage_config(cfg, model: str, stage: str | None = None):
+    """Resolve the named stage, retaining model-based routing for older callers."""
+    if stage is None:
+        stage = "code" if cfg.agent.code.model == model else "feedback"
+    if stage not in ("code", "feedback"):
+        raise ValueError(f"Unsupported LLM stage: {stage}")
+    return getattr(cfg.agent, stage)
+
+
+def request_max_tokens(model_name: str, configured: int, requested: int | None = None) -> int:
+    """Keep per-call overrides within the model family's advertised output budget."""
+    limit = configured if requested is None else requested
+    name = model_name.lower()
+    if name.startswith("gemini"):
+        return min(limit, 16384)
+    if name.startswith("deepseek"):
+        return min(limit, 65536)
+    return limit
+
+
 _PROFILES: dict[str, dict] = {
     # ── Qwen series ──────────────────────────────────────────────────────
     "qwen": {
@@ -50,6 +70,17 @@ _PROFILES: dict[str, dict] = {
         },
         "non_thinking": {
             "temperature": 1.0, "top_p": 0.95,
+        },
+    },
+
+    # K2.6 uses a different fixed temperature in non-thinking mode.
+    # Let the provider choose it; the gateway rejects an explicit override.
+    "kimi-k2.6": {
+        "thinking": {
+            "temperature": 1.0, "top_p": 0.95,
+        },
+        "non_thinking": {
+            "temperature": None, "top_p": 0.95,
         },
     },
 
@@ -88,10 +119,17 @@ _THINKING_EXTRA_BODY: dict[str, dict] = {
     "qwen":     {"enable_thinking": True},
     "kimi":     {},                          # Kimi enables thinking by default
     "deepseek": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+    "deepseek-v4.1-flash-1017": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
     "gpt":      {},
     # Claude Opus 4.6/4.7 + Sonnet 4.6: adaptive thinking is the recommended
     # mode (required on Opus 4.7). Auto-enables interleaved thinking.
     "claude":   {"thinking": {"type": "adaptive"}},
+}
+
+_NON_THINKING_EXTRA_BODY: dict[str, dict] = {
+    "deepseek-v4": {"thinking": {"type": "disabled"}},
+    "deepseek-flash": {"thinking": {"type": "disabled"}},
+    "kimi-k2.6": {"thinking": {"type": "disabled"}},
 }
 
 # Models that only support {"type": "json_object"}, not json_schema + strict.
@@ -126,12 +164,13 @@ def supports_tool_choice_required(model_name: str) -> bool:
     return not any(name.startswith(p) for p in _NO_TOOL_CHOICE_REQUIRED_PREFIXES)
 
 
-def get_thinking_extra_body(model_name: str) -> dict:
-    """Return model-specific extra_body params for thinking mode (synced from agentic-mle)."""
+def get_thinking_extra_body(model_name: str, use_thinking: bool = True) -> dict:
+    """Return model-specific extra_body params for the selected thinking mode."""
     name = (model_name or "").lower()
-    for key in sorted(_THINKING_EXTRA_BODY, key=len, reverse=True):
+    params = _THINKING_EXTRA_BODY if use_thinking else _NON_THINKING_EXTRA_BODY
+    for key in sorted(params, key=len, reverse=True):
         if name.startswith(key):
-            return dict(_THINKING_EXTRA_BODY[key])
+            return dict(params[key])
     return {}
 
 

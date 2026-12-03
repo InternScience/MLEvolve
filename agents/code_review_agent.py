@@ -91,6 +91,7 @@ def run(agent, node: SearchNode) -> str:
                     user_message=None,
                     func_spec=CODE_REVIEW_SPEC,
                     model=agent.acfg.code.model,
+                    stage="code",
                     temperature=agent.acfg.code.temp,
                     cfg=agent.cfg
                 ),

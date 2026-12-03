@@ -38,6 +38,7 @@ class SearchNode(DataClassJsonMixin):
     # ---- execution info ----
     _term_out: list[str] = field(default=None, kw_only=True)  # type: ignore
     exec_time: float = field(default=None, kw_only=True)  # type: ignore
+    execution_skipped: bool = field(default=False, kw_only=True)
     exc_type: str | None = field(default=None, kw_only=True)
     exc_info: dict | None = field(default=None, kw_only=True)
     exc_stack: list[tuple] | None = field(default=None, kw_only=True)
@@ -185,7 +186,7 @@ class SearchNode(DataClassJsonMixin):
         
     def has_no_bug_child(self):
         for child in self.children:
-            if not child.is_buggy:
+            if not child.execution_skipped and not child.is_buggy:
                 return True
         return False
 
@@ -199,7 +200,7 @@ class SearchNode(DataClassJsonMixin):
         summary = []
 
         candidates = [n for n in self.children
-                      if n.is_buggy is not None or n.stage == "draft"]
+                      if n.execution_skipped or n.is_buggy is not None or n.stage == "draft"]
 
         # The metric direction is carried by MetricValue.maximize. Without it a
         # minimize metric (RMSE, MAE, logloss) is ranked backwards and the model
@@ -234,7 +235,9 @@ class SearchNode(DataClassJsonMixin):
                 else:
                     summary_part += f"Code Changes: (minimal or formatting changes only)\n"
 
-            if n.is_buggy is None:
+            if n.execution_skipped:
+                summary_part += f"Status: {n.analysis}\n"
+            elif n.is_buggy is None:
                 summary_part += f"Status: Code generated, execution pending (will run in parallel with other drafts).\n"
             elif n.is_buggy is True:
                 summary_part += f"Results: The implementation of this design has bugs.\n"
@@ -254,11 +257,14 @@ class SearchNode(DataClassJsonMixin):
             summary.append("")
         else:
             total_attempts = len(sorted_children)
-            pending = [n for n in sorted_children if n.is_buggy is None]
+            skipped = sum(n.execution_skipped for n in sorted_children)
+            pending = [n for n in sorted_children if not n.execution_skipped and n.is_buggy is None]
             executed = [n for n in sorted_children if n.is_buggy is not None]
             successful = [n for n in executed if n.is_buggy is False]
 
             stats_parts = []
+            if skipped:
+                stats_parts.append(f"{skipped} skipped (unchanged code)")
             if pending:
                 stats_parts.append(f"{len(pending)} pending execution")
             if executed:
@@ -390,7 +396,9 @@ class SearchNode(DataClassJsonMixin):
         if self.code and need_code:
             summary_part += f"Code: {self.code}\n"
 
-        if self.is_buggy is True:
+        if self.execution_skipped:
+            summary_part += f"Status: {self.analysis}\n"
+        elif self.is_buggy is True:
             summary_part += f"Results: The implementation of this design has bugs.\n"
             if self.analysis:
                 summary_part += f"Analysis: {self.analysis}\n"
@@ -466,7 +474,7 @@ class Journal(DataClassJsonMixin):
     @property
     def good_nodes(self) -> list[SearchNode]:
         """Return a list of nodes that are not considered buggy by the agent."""
-        return [n for n in self.nodes if not n.is_buggy]
+        return [n for n in self.nodes if not n.execution_skipped and not n.is_buggy]
 
     def get_best_node(self, only_good=True) -> None | SearchNode:
         """Return the best solution found so far (node with the highest validation metric)."""

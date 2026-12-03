@@ -88,6 +88,7 @@ def run(agent, node: SearchNode) -> dict:
                 user_message=None,
                 func_spec=DATA_LEAKAGE_CHECK_SPEC,
                 model=agent.acfg.feedback.model,
+                stage="feedback",
                 temperature=agent.acfg.feedback.temp,
                 cfg=agent.cfg
             ),
